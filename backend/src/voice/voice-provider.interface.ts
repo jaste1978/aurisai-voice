@@ -41,3 +41,26 @@ export interface VoiceProvider {
 }
 
 export const VOICE_PROVIDERS = 'VOICE_PROVIDERS'; // DI token for the provider list
+
+// Error a provider throws when it fails to place a call. `retryable` MUST only
+// be true when the provider is certain the call was NOT dispatched (missing
+// config, DNS/connection error, or a vendor response rejecting the request
+// before it was placed). Leave it false for anything ambiguous — a timeout or a
+// 5xx after the vendor accepted — so the registry never risks a duplicate call.
+export class VoiceDispatchError extends Error {
+  constructor(
+    message: string,
+    public readonly retryable = false,
+    public readonly cause?: unknown,
+  ) {
+    super(message);
+    this.name = 'VoiceDispatchError';
+  }
+}
+
+// Only fail over when the thrown error explicitly says the call was never
+// dispatched. Any other error (plain Error, unexpected throw) is treated as
+// non-retryable so a non-idempotent call is never placed twice.
+export function isRetryableDispatchError(err: unknown): boolean {
+  return err instanceof VoiceDispatchError && err.retryable === true;
+}

@@ -1,12 +1,26 @@
 import { Injectable, Logger, BadRequestException } from '@nestjs/common';
 import { BolnaProvider } from './providers/bolna.provider';
 import { DograhProvider } from './providers/dograh.provider';
-import { VoiceProvider, TriggerCallInput, TriggerCallResult, ExecutionResult } from './voice-provider.interface';
+import {
+  VoiceProvider,
+  TriggerCallInput,
+  TriggerCallResult,
+  ExecutionResult,
+  isRetryableDispatchError,
+} from './voice-provider.interface';
 
 // Registry + selection + failover across voice providers.
 //   default provider:  VOICE_PROVIDER env (fallback 'bolna')
-//   failover:          on unless VOICE_FAILOVER='false' — if the chosen provider
-//                      errors placing a call, try the next *configured* one.
+//   failover:          on unless VOICE_FAILOVER='false'. Because placing a call
+//                      is NOT idempotent, we only fail over to the next provider
+//                      when the failed provider is *certain* the call was never
+//                      dispatched (it threw a retryable VoiceDispatchError, e.g.
+//                      missing config, a connection error, or a pre-dispatch 4xx).
+//                      Ambiguous errors (timeouts, 5xx after accept) stop the
+//                      attempt rather than risk dialing the same number twice.
+//   explicit provider: when a caller names a provider, it is authoritative — we
+//                      place the call on exactly that provider or raise an error,
+//                      never silently substitute another vendor, and never fail over.
 @Injectable()
 export class VoiceService {
   private readonly logger = new Logger(VoiceService.name);
@@ -31,9 +45,10 @@ export class VoiceService {
     }));
   }
 
-  // Ordered candidate list: [chosen, …other configured] for failover.
-  private order(override?: string, agentProvider?: string): VoiceProvider[] {
-    const chosen = (override || agentProvider || this.defaultName).toLowerCase();
+  // Ordered candidate list for a non-explicit call: [chosen, …other configured].
+  // Only *configured* providers are included.
+  private order(agentProvider?: string): VoiceProvider[] {
+    const chosen = (agentProvider || this.defaultName).toLowerCase();
     const names = [chosen, ...[...this.providers.keys()].filter((n) => n !== chosen)];
     const seen = new Set<string>();
     const out: VoiceProvider[] = [];
@@ -48,28 +63,50 @@ export class VoiceService {
     input: TriggerCallInput,
     opts: { provider?: string; agentProvider?: string } = {},
   ): Promise<TriggerCallResult> {
-    const candidates = this.failoverEnabled
-      ? this.order(opts.provider, opts.agentProvider)
-      : this.order(opts.provider, opts.agentProvider).slice(0, 1);
+    let candidates: VoiceProvider[];
+
+    if (opts.provider) {
+      // Explicit request: that exact provider, or a clear error — no substitution.
+      const p = this.get(opts.provider);
+      if (!p) {
+        throw new BadRequestException(
+          `Unknown voice provider '${opts.provider}'. Known: ${[...this.providers.keys()].join(', ')}.`,
+        );
+      }
+      if (!p.isConfigured()) {
+        throw new BadRequestException(`Voice provider '${opts.provider}' is not configured.`);
+      }
+      candidates = [p]; // explicit → never fail over to a different vendor
+    } else {
+      candidates = this.order(opts.agentProvider);
+      if (!this.failoverEnabled) candidates = candidates.slice(0, 1);
+    }
 
     if (!candidates.length) {
       throw new BadRequestException('No voice provider is configured. Set VOICE_PROVIDER and provider credentials.');
     }
 
     let lastErr: any;
-    for (const p of candidates) {
+    for (let i = 0; i < candidates.length; i++) {
+      const p = candidates[i];
       try {
         const result = await p.triggerCall(input);
-        if (p.name !== (opts.provider || opts.agentProvider || this.defaultName)) {
-          this.logger.warn(`Voice failover: placed call via '${p.name}'`);
-        }
+        if (i > 0) this.logger.warn(`Voice failover: placed call via '${p.name}' after an earlier provider failed.`);
         return result;
       } catch (err: any) {
         lastErr = err;
-        this.logger.warn(`Provider '${p.name}' failed to place call: ${err.message}. Trying next…`);
+        const retryable = isRetryableDispatchError(err);
+        const hasNext = i < candidates.length - 1;
+        this.logger.warn(
+          `Provider '${p.name}' failed to place call: ${err?.message}.` +
+            (retryable && hasNext ? ' Call was not dispatched — trying next provider…' : ''),
+        );
+        // Stop unless we are *sure* no call went out AND another provider remains.
+        // This prevents a timeout / post-accept error from triggering a duplicate call.
+        if (!retryable) break;
       }
     }
-    throw new BadRequestException(`All voice providers failed. Last error: ${lastErr?.message || 'unknown'}`);
+    throw new BadRequestException(`Voice call failed. Last error: ${lastErr?.message || 'unknown'}`);
   }
 
   // Sync/poll a call on the SAME provider that placed it.

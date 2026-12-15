@@ -28,7 +28,7 @@ export class BolnaService {
 
   // Account info for the current API key (email, wallet balance, etc.)
   async getMe() {
-    const res = await this.api.get('/me');
+    const res = await this.api.get('/user/me');
     return res.data;
   }
 
